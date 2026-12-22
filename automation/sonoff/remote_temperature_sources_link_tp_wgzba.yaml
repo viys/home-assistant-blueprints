@@ -21,7 +21,6 @@ blueprint:
               model: TP-WGZBA
             - integration: mqtt
               manufacturer: SONOFF
-              model: Zigbee thermostat panel
               model_id: TP-WGZBA
     source_entity_1:
       name: Remote temperature source 1
@@ -78,18 +77,43 @@ variables:
       {%- endif -%}
     {%- endfor -%}
     {{- ns.entities[0] if ns.entities | count == 1 else '' -}}
+  mqtt_official_temperature_sensor_select: >
+    {{ (device_entities(target_device) or [])
+       | select('match', '^select\\..*_temperature_sensor_select(?:_[0-9]+)?$')
+       | list }}
+  mqtt_official_external_temperature_input: >
+    {{ (device_entities(target_device) or [])
+       | select('match', '^number\\..*_external_temperature_input(?:_[0-9]+)?$')
+       | list }}
+  mqtt_private_temperature_sensor_select: >
+    {{ (device_entities(target_device) or [])
+       | select('match', '^select\\..*_remote_property_linkage_remote_temp_bind(?:_[0-9]+)?$')
+       | list }}
+  mqtt_private_external_temperature_input: >
+    {{ (device_entities(target_device) or [])
+       | select('match', '^number\\..*_remote_property_linkage_remote_temp(?:_[0-9]+)?$')
+       | list }}
   mqtt_temperature_sensor_select: >
-    {{ (device_entities(target_device) or [])
-       | select('match', '^select\\..*_temperature_sensor_select$')
-       | list
-       | first
-       | default('', true) }}
+    {{ mqtt_official_temperature_sensor_select[0]
+       if mqtt_official_temperature_sensor_select | count == 1
+       else (mqtt_private_temperature_sensor_select[0]
+             if mqtt_official_temperature_sensor_select | count == 0
+                and mqtt_private_temperature_sensor_select | count == 1
+             else '') }}
   mqtt_external_temperature_input: >
-    {{ (device_entities(target_device) or [])
-       | select('match', '^number\\..*_external_temperature_input$')
-       | list
-       | first
-       | default('', true) }}
+    {{ mqtt_official_external_temperature_input[0]
+       if mqtt_official_external_temperature_input | count == 1
+       else (mqtt_private_external_temperature_input[0]
+             if mqtt_official_external_temperature_input | count == 0
+                and mqtt_private_external_temperature_input | count == 1
+             else '') }}
+  mqtt_private_remote_temperature: >
+    {{ mqtt_official_temperature_sensor_select | count == 0
+       and mqtt_private_temperature_sensor_select | count == 1 }}
+  mqtt_private_source_ready: >
+    {{ not (mqtt_private_remote_temperature | bool)
+       or states(mqtt_temperature_sensor_select) not in
+          ['unbound', 'local_unbound', 'unknown', 'unavailable'] }}
   mqtt_remote_slots: >
     {%- set ns = namespace(slots=[]) -%}
     {%- for index in range(1, 4) -%}
@@ -185,10 +209,11 @@ conditions:
                and zha_temperature_source_mode | trim != ''
                and is_state(zha_temperature_source_mode, 'external_sensor'))
               or (target_integration | trim == 'mqtt'
-                  and device_attr(target_device, 'model') == 'Zigbee thermostat panel'
+                  and device_attr(target_device, 'model_id') == 'TP-WGZBA'
                   and (mqtt_supports_multi_remote_temperature | bool
                        or (mqtt_external_temperature_input | trim != ''
-                           and mqtt_temperature_sensor_select | trim != '')))) }}
+                           and mqtt_temperature_sensor_select | trim != ''
+                           and mqtt_private_source_ready | bool)))) }}
 
 actions:
   - choose:
@@ -331,6 +356,7 @@ actions:
               {{ target_integration | trim == 'mqtt'
                  and not (mqtt_supports_multi_remote_temperature | bool)
                  and source_1_valid | bool
+                 and mqtt_private_source_ready | bool
                  and trigger.id == 'source_changed'
                  and trigger.event.data.entity_id == source_entity_1 }}
         sequence:

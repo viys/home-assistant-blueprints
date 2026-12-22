@@ -2,9 +2,14 @@
 
 import unittest
 
-from tests.common.entity_discovery import assert_entity_id_compatibility
+from tests.common.entity_discovery import NUMBERED_ENTITY_IDS, assert_entity_id_compatibility
 from tools.blueprint_coverage import ROOT
 from tools.blueprint_runner import BlueprintRunner, HandledServiceError, ha_bool
+
+
+PRIVATE_MODE = "select.target_remote_property_linkage_remote_temp_bind"
+PRIVATE_VALUE = "number.target_remote_property_linkage_remote_temp"
+PRIVATE_MODES = ("bound", "remote_bound", "local_offline", "remote_recovered")
 
 
 def sources(integration="zha", version="0x00001006", extras=True):
@@ -15,13 +20,24 @@ def sources(integration="zha", version="0x00001006", extras=True):
                                source_entity_2="sensor.source2" if extras else "",
                                source_entity_3="sensor.source3" if extras else ""))
     run.devices["target"] = dict(manufacturer="SONOFF", model="TP-WGZBA" if integration == "zha" else "Zigbee thermostat panel",
-                                  identifiers=[(integration, "00:11")], sw_version=version)
+                                  model_id="TP-WGZBA", identifiers=[(integration, "00:11")], sw_version=version)
     run.entity_map["target"] = ["sensor.target_temperature_source_mode",
                                 "select.target_temperature_sensor_select",
                                 "number.target_external_temperature_input"]
     run.set_state("sensor.target_temperature_source_mode", "external_sensor", device_class="enum")
     for index in (1, 2, 3):
         run.set_state(f"sensor.source{index}", str(19 + index), "°C")
+    return run
+
+
+def private_mqtt_sources():
+    """Bind the sources blueprint to the private converter's single remote input."""
+    # Numbered multi-source slots stay absent so the legacy MQTT path is used.
+    run = sources("mqtt")
+    run.devices["target"]["model"] = "TP-WGZBA"
+    run.entity_map["target"] = [PRIVATE_MODE, PRIVATE_VALUE]
+    run.set_state(PRIVATE_MODE, "remote_bound")
+    run.set_state(PRIVATE_VALUE, "20", "°C", min=0, max=35, step=0.01)
     return run
 
 
@@ -193,10 +209,14 @@ class MultiSourceTests(unittest.TestCase):
         run.fire("source_changed", entity="sensor.target_temperature_source_mode", new_state=None)
         self.assertEqual(run.calls, [])
         for integration in ("zha", "mqtt"):
-            for field, value in (("manufacturer", "OTHER"), ("model", "OTHER"), ("identifiers", [])):
+            identity = "model" if integration == "zha" else "model_id"
+            for field, value in (("manufacturer", "OTHER"), (identity, "OTHER"), ("identifiers", [])):
                 run = sources(integration)
                 run.devices["target"][field] = value
-                run.fire("ha_started")
+                if integration == "mqtt":
+                    run.fire("source_changed", entity="sensor.source1", new_state=run.states["sensor.source1"])
+                else:
+                    run.fire("ha_started")
                 self.assertEqual(run.calls, [])
             run = sources(integration)
             run.entity_map["target"] = []
@@ -214,6 +234,97 @@ class MultiSourceTests(unittest.TestCase):
         run.fail.clear()
         run.fire("source_changed", entity="sensor.source2", new_state=run.states["sensor.source2"])
         self.assertEqual(run.calls[-1]["data"]["attribute"], 0xFF12)
+
+    def test_mqtt_model_description_does_not_block_model_id_dispatch(self):
+        """Stable MQTT model IDs identify the thermostat when converter text changes."""
+        # Official converter fixtures keep the historical descriptive model string.
+        for description in ("Zigbee thermostat panel", "TP-WGZBA",
+                            "Floor heating thermostat with SONOFF private 0xFC11 cluster", None):
+            run = sources("mqtt")
+            run.devices["target"]["model"] = description
+            run.fire("source_changed", entity="sensor.source1", new_state=run.states["sensor.source1"])
+            self.assertEqual(run.calls[0]["target"]["entity_id"], "number.target_external_temperature_input")
+
+
+class PrivateConverterSourceTests(unittest.TestCase):
+    """Send source 1 through the private converter when official controls are absent."""
+
+    def test_private_entities_receive_only_source_one_updates(self):
+        """Legacy MQTT behavior writes the private number and ignores extra sources."""
+        # Startup and reload still skip the single-source MQTT path.
+        for value, unit in (("20", "°C"), ("68", "°F"), ("293.15", "K")):
+            run = private_mqtt_sources()
+            run.set_state("sensor.source1", value, unit)
+            run.fire("source_changed", entity="sensor.source1", new_state=run.states["sensor.source1"])
+            self.assertEqual(run.calls, [{"action": "number.set_value",
+                                          "target": {"entity_id": PRIVATE_VALUE},
+                                          "data": {"value": 20}}])
+        for trigger, entity in (("ha_started", None), ("automation_reloaded", None),
+                                ("source_changed", "sensor.source2"), ("source_changed", "sensor.source3")):
+            run = private_mqtt_sources()
+            run.fire(trigger, entity=entity, new_state=run.states[entity] if entity else None)
+            self.assertEqual(run.calls, [])
+
+    def test_private_non_unbind_modes_receive_source_one(self):
+        """Any private bind state other than unbind still receives source 1."""
+        # Writing the private number is what makes the converter publish remote_bound.
+        for mode in PRIVATE_MODES:
+            with self.subTest(mode=mode):
+                run = private_mqtt_sources()
+                run.set_state(PRIVATE_MODE, mode)
+                run.fire("source_changed", entity="sensor.source1", new_state=run.states["sensor.source1"])
+                self.assertEqual(run.calls, [{"action": "number.set_value",
+                                              "target": {"entity_id": PRIVATE_VALUE},
+                                              "data": {"value": 20}}])
+                self.assertNotIn("select.select_option", [call["action"] for call in run.calls])
+
+    def test_private_unbind_modes_do_not_receive_source_one(self):
+        """Leave an unbound private converter under user control."""
+        # A temperature write would otherwise force the converter back to remote_bound.
+        for mode in ("unbound", "local_unbound", "unknown", "unavailable"):
+            with self.subTest(mode=mode):
+                run = private_mqtt_sources()
+                run.set_state(PRIVATE_MODE, mode)
+                run.fire("source_changed", entity="sensor.source1", new_state=run.states["sensor.source1"])
+                self.assertEqual(run.calls, [])
+
+    def test_official_entities_are_preferred_when_both_converters_are_present(self):
+        """Keep writing the official number if both entity pairs exist on the device."""
+        # Mixed discovery must not send the same source to two destination controls.
+        run = sources("mqtt")
+        run.entity_map["target"].extend([PRIVATE_MODE, PRIVATE_VALUE])
+        run.set_state(PRIVATE_MODE, "remote_bound")
+        run.set_state(PRIVATE_VALUE, "20", "°C")
+        run.fire("source_changed", entity="sensor.source1", new_state=run.states["sensor.source1"])
+        self.assertEqual(run.calls[0]["target"]["entity_id"], "number.target_external_temperature_input")
+
+    def test_missing_or_ambiguous_private_controls_fail_closed(self):
+        """Refuse incomplete or duplicate private matches rather than guessing."""
+        # Official controls remain absent so the private fallback is the only path.
+        for entity in (PRIVATE_MODE, PRIVATE_VALUE):
+            for ambiguous in (False, True):
+                run = private_mqtt_sources()
+                if ambiguous:
+                    duplicate = entity + "_2"
+                    snapshot = run.states[entity]
+                    run.entity_map["target"].append(duplicate)
+                    run.set_state(duplicate, snapshot["state"], **snapshot["attributes"])
+                else:
+                    run.entity_map["target"].remove(entity)
+                run.fire("source_changed", entity="sensor.source1", new_state=run.states["sensor.source1"])
+                self.assertEqual(run.calls, [])
+
+    def test_numbered_private_controls_still_receive_source_one(self):
+        """HA conflict suffixes must not hide the private converter pair."""
+        # Numbering-only cases check suffix handling for the new MQTT contracts.
+        def exercise(run, entity_ids):
+            """Send source 1 through the possibly numbered private number."""
+            # Extra sources must still be ignored on this single-input converter.
+            run.fire("source_changed", entity="sensor.source1", new_state=run.states["sensor.source1"])
+
+        assert_entity_id_compatibility(self, private_mqtt_sources, exercise, "target",
+                                       expected_actions=["number.set_value"],
+                                       variants=NUMBERED_ENTITY_IDS)
 
 
 def mqtt_sources(extras=True):

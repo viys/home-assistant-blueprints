@@ -4,8 +4,13 @@ from datetime import timedelta
 import unittest
 
 from tests.common.single_source_checks import single_source
-from tests.common.entity_discovery import assert_entity_id_compatibility
+from tests.common.entity_discovery import NUMBERED_ENTITY_IDS, assert_entity_id_compatibility
 from tools.blueprint_runner import HandledServiceError
+
+
+PRIVATE_MODE = "select.target_remote_property_linkage_remote_temp_bind"
+PRIVATE_VALUE = "number.target_remote_property_linkage_remote_temp"
+PRIVATE_MODES = ("bound", "remote_bound", "local_offline", "remote_recovered")
 
 
 def average_runner(integration="zha", sources=None):
@@ -18,6 +23,17 @@ def average_runner(integration="zha", sources=None):
     run.set_state("sensor.second", "24", "°C")
     if integration == "mqtt":
         run.set_state("select.target_temperature_sensor_select", "remote_temperature")
+    return run
+
+
+def private_average_runner(sources=None):
+    """Bind averaging to the private Z2M converter's bind select and temperature number."""
+    # Official converter entities are omitted so the private fallback is required.
+    run = average_runner("mqtt", sources)
+    run.devices["target"]["model"] = "TP-WGZBA"
+    run.entity_map["target"] = [PRIVATE_MODE, PRIVATE_VALUE]
+    run.set_state(PRIVATE_MODE, "remote_bound")
+    run.set_state(PRIVATE_VALUE, "20", "°C", min=0, max=35, step=0.01)
     return run
 
 
@@ -193,9 +209,11 @@ class AverageTemperatureTests(unittest.TestCase):
             integration = target_filter["integration"]
             target = average_runner(integration).devices["target"]
             self.assertEqual(target_filter["manufacturer"], target["manufacturer"])
-            self.assertEqual(target_filter["model"], target["model"])
-            if integration == "mqtt":
+            if integration == "zha":
+                self.assertEqual(target_filter["model"], target["model"])
+            else:
                 self.assertEqual(target_filter["model_id"], target["model_id"])
+                self.assertNotIn("model", target_filter)
 
     def test_start_reload_and_periodic_refresh_keep_fresh_unchanged_average(self):
         """Refreshing the receiver never refreshes the sources' validity clock."""
@@ -227,7 +245,8 @@ class AverageTemperatureTests(unittest.TestCase):
         """Only supported targets with an enabled external source can receive values."""
         # No automatic switch from a deliberately selected internal sensor.
         for integration in ("zha", "mqtt"):
-            for field, value in (("manufacturer", "OTHER"), ("model", "OTHER"), ("identifiers", [])):
+            identity = "model" if integration == "zha" else "model_id"
+            for field, value in (("manufacturer", "OTHER"), (identity, "OTHER"), ("identifiers", [])):
                 run = average_runner(integration)
                 run.devices["target"][field] = value
                 run.fire("periodic_sync")
@@ -500,3 +519,91 @@ class SourceNotificationTests(unittest.TestCase):
             run.fire("automation_reloaded")
             self.assertEqual([call["action"] for call in run.calls],
                              ["persistent_notification.dismiss"])
+
+
+class PrivateConverterAverageTests(unittest.TestCase):
+    """Average onto the private converter without the official offline restore sequence."""
+
+    def test_private_bound_modes_receive_the_average(self):
+        """Any private bind state other than unbind still receives the average."""
+        # Writing the private number is what makes the converter publish remote_bound.
+        for mode in PRIVATE_MODES:
+            with self.subTest(mode=mode):
+                run = private_average_runner()
+                run.set_state(PRIVATE_MODE, mode)
+                run.fire("periodic_sync")
+                self.assertEqual(run.calls, [{"action": "number.set_value",
+                                              "target": {"entity_id": PRIVATE_VALUE},
+                                              "data": {"value": 22.0}}])
+
+    def test_unbound_private_modes_are_never_enabled(self):
+        """Leave an unbound private converter under user control."""
+        # Unknown or local-only states are not proof of an existing remote binding.
+        for mode in ("unbound", "local_unbound", "local_temperature", "unknown", "unavailable"):
+            with self.subTest(mode=mode):
+                run = private_average_runner()
+                run.set_state(PRIVATE_MODE, mode)
+                run.fire("periodic_sync")
+                self.assertEqual(run.calls, [])
+
+    def test_private_mode_enable_syncs_and_does_not_restore_a_selector(self):
+        """A private bind-state recovery writes the average without changing the selector."""
+        # Official remote_source_offline restoration must stay unused on this converter.
+        run = private_average_runner()
+        old = run.set_state(PRIVATE_MODE, "local_unbound")
+        new = run.set_state(PRIVATE_MODE, "remote_bound")
+        run.dispatch_state(PRIVATE_MODE, old, new)
+        self.assertEqual([call["action"] for call in run.calls], ["number.set_value"])
+        self.assertEqual(run.calls[0]["target"]["entity_id"], PRIVATE_VALUE)
+        run.calls.clear()
+        run.set_state(PRIVATE_MODE, "remote_source_offline")
+        run.fire("periodic_sync")
+        self.assertEqual([call["action"] for call in run.calls], ["number.set_value"])
+        self.assertEqual(run.calls[0]["target"]["entity_id"], PRIVATE_VALUE)
+
+    def test_official_entities_are_preferred_when_both_converters_are_present(self):
+        """Keep the official number and offline restore path when both pairs exist."""
+        # Private fallback is only used when the official select is absent.
+        run = average_runner("mqtt")
+        run.entity_map["target"].extend([PRIVATE_MODE, PRIVATE_VALUE])
+        run.set_state(PRIVATE_MODE, "remote_bound")
+        run.set_state(PRIVATE_VALUE, "20", "°C")
+        run.set_state("select.target_temperature_sensor_select", "remote_source_offline")
+        run.set_state("number.target_external_temperature_input", "22", "°C")
+        run.fire("periodic_sync")
+        self.assertEqual([call["action"] for call in run.calls], ["number.set_value", "select.select_option"])
+        self.assertEqual(run.calls[0]["target"]["entity_id"], "number.target_external_temperature_input")
+
+    def test_missing_or_ambiguous_private_controls_fail_closed(self):
+        """Refuse incomplete or duplicate private matches rather than guessing."""
+        # A second bind select or temperature number must not pick an arbitrary control.
+        for entity in (PRIVATE_MODE, PRIVATE_VALUE):
+            for ambiguous in (False, True):
+                run = private_average_runner()
+                if ambiguous:
+                    duplicate = entity + "_2"
+                    snapshot = run.states[entity]
+                    run.entity_map["target"].append(duplicate)
+                    run.set_state(duplicate, snapshot["state"], **snapshot["attributes"])
+                else:
+                    run.entity_map["target"].remove(entity)
+                run.fire("periodic_sync")
+                self.assertEqual(run.calls, [])
+
+    def test_numbered_private_controls_and_mqtt_model_text(self):
+        """Numbered private IDs and converter descriptions still reach the average write."""
+        # MQTT identity uses model_id, so descriptive model text can change freely.
+        def exercise(run, entity_ids):
+            """Send one average through the possibly numbered private number."""
+            # The write target must follow the numbered private entity ID.
+            run.fire("periodic_sync")
+
+        assert_entity_id_compatibility(self, private_average_runner, exercise, "target",
+                                       expected_actions=["number.set_value"],
+                                       variants=NUMBERED_ENTITY_IDS)
+        for description in ("Zigbee thermostat panel", "TP-WGZBA",
+                            "Floor heating thermostat with SONOFF private 0xFC11 cluster", None):
+            run = private_average_runner()
+            run.devices["target"]["model"] = description
+            run.fire("periodic_sync")
+            self.assertEqual(run.calls[0]["target"]["entity_id"], PRIVATE_VALUE)

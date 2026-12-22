@@ -26,7 +26,6 @@ blueprint:
               model: TP-WGZBA
             - integration: mqtt
               manufacturer: SONOFF
-              model: Zigbee thermostat panel
               model_id: TP-WGZBA
     source_timeout:
       name: Temperature validity period
@@ -78,14 +77,39 @@ variables:
       {% endif %}
     {% endfor %}
     {{ ns.entities[0] if ns.entities | count == 1 else '' }}
+  mqtt_official_temperature_sensor_select: >
+    {{ (device_entities(target_device) or [])
+       | select('match', '^select\\..*_temperature_sensor_select(?:_[0-9]+)?$')
+       | list }}
+  mqtt_official_external_temperature_input: >
+    {{ (device_entities(target_device) or [])
+       | select('match', '^number\\..*_external_temperature_input(?:_[0-9]+)?$')
+       | list }}
+  mqtt_private_temperature_sensor_select: >
+    {{ (device_entities(target_device) or [])
+       | select('match', '^select\\..*_remote_property_linkage_remote_temp_bind(?:_[0-9]+)?$')
+       | list }}
+  mqtt_private_external_temperature_input: >
+    {{ (device_entities(target_device) or [])
+       | select('match', '^number\\..*_remote_property_linkage_remote_temp(?:_[0-9]+)?$')
+       | list }}
   mqtt_temperature_sensor_select: >
-    {{ (device_entities(target_device) or [])
-       | select('match', '^select\\..*_temperature_sensor_select$')
-       | list | first | default('', true) }}
+    {{ mqtt_official_temperature_sensor_select[0]
+       if mqtt_official_temperature_sensor_select | count == 1
+       else (mqtt_private_temperature_sensor_select[0]
+             if mqtt_official_temperature_sensor_select | count == 0
+                and mqtt_private_temperature_sensor_select | count == 1
+             else '') }}
   mqtt_external_temperature_input: >
-    {{ (device_entities(target_device) or [])
-       | select('match', '^number\\..*_external_temperature_input$')
-       | list | first | default('', true) }}
+    {{ mqtt_official_external_temperature_input[0]
+       if mqtt_official_external_temperature_input | count == 1
+       else (mqtt_private_external_temperature_input[0]
+             if mqtt_official_external_temperature_input | count == 0
+                and mqtt_private_external_temperature_input | count == 1
+             else '') }}
+  mqtt_private_remote_temperature: >
+    {{ mqtt_official_temperature_sensor_select | count == 0
+       and mqtt_private_temperature_sensor_select | count == 1 }}
 
 triggers:
   - trigger: state
@@ -181,10 +205,11 @@ actions:
                and target_ieee | trim != ''
                and is_state(zha_temperature_source_mode, 'external_sensor'))
               or (target_integration | trim == 'mqtt'
-                  and device_attr(target_device, 'model') == 'Zigbee thermostat panel'
+                  and device_attr(target_device, 'model_id') == 'TP-WGZBA'
                   and mqtt_external_temperature_input | trim != ''
                   and states(mqtt_temperature_sensor_select) in
-                      ['external', 'remote_temperature', 'remote_source_offline'])) }}
+                      ['external', 'remote_temperature', 'remote_source_offline',
+                       'bound', 'remote_bound', 'local_offline', 'remote_recovered'])) }}
 
   - variables:
       valid_sources: >
@@ -240,7 +265,9 @@ actions:
           - choose:
               - conditions:
                   - condition: template
-                    value_template: "{{ is_state(mqtt_temperature_sensor_select, 'remote_source_offline') }}"
+                    value_template: >
+                      {{ not (mqtt_private_remote_temperature | bool)
+                         and is_state(mqtt_temperature_sensor_select, 'remote_source_offline') }}
                 sequence:
                   # MQTT publish completion alone does not confirm the converter cache.
                   - wait_template: >

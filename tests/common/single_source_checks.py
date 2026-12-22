@@ -122,7 +122,8 @@ class SingleSourceChecks:
                     new = run.set_state("sensor.source", value, unit)
                     run.dispatch_state("sensor.source", old, new)
                     self.assertEqual(run.calls, [], (case[0], integration, value, unit))
-                for field, value in (("manufacturer", "OTHER"), ("model", "OTHER"), ("identifiers", [])):
+                identity = "model_id" if integration == "mqtt" and case[0].endswith("_tp_wgzba.yaml") else "model"
+                for field, value in (("manufacturer", "OTHER"), (identity, "OTHER"), ("identifiers", [])):
                     run = single_source(case, integration)
                     run.devices["target"][field] = value
                     run.fire("source_temperature")

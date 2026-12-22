@@ -21,7 +21,6 @@ blueprint:
               model: TP-WGZBA
             - integration: mqtt
               manufacturer: SONOFF
-              model: Zigbee thermostat panel
               model_id: TP-WGZBA
 
     target_trvs:
