@@ -31,6 +31,22 @@ def fanout(source_integration="zha", targets=None):
 class TargetTemperatureTests(unittest.TestCase):
     """Verify target changes, supported destinations, boundary values, and logging."""
 
+    def test_mqtt_source_selector_uses_model_id_without_converter_text(self):
+        """Offer MQTT TP-WGZBA panels by stable model ID rather than converter description."""
+        # Private and official converters publish different model strings for the same panel.
+        run = fanout("mqtt")
+        filters = run.doc["blueprint"]["input"]["source_tp_wgzba"]["selector"]["device"]["filter"]
+        mqtt_filter = next(item for item in filters if item["integration"] == "mqtt")
+        self.assertEqual(mqtt_filter, {"integration": "mqtt", "manufacturer": "SONOFF", "model_id": "TP-WGZBA"})
+        for description in ("Zigbee thermostat panel", "TP-WGZBA",
+                            "Floor heating thermostat with SONOFF private 0xFC11 cluster", None):
+            run = fanout("mqtt", targets=["zbt"])
+            run.devices["panel"]["model"] = description
+            old = run.set_state("climate.panel", "heat", temperature=19)
+            new = run.set_state("climate.panel", "heat", temperature=21)
+            run.dispatch_state("climate.panel", old, new)
+            self.assertEqual(run.calls[0]["data"]["ieee"], "ieee-zbt")
+
     def test_changed_target_forwards_supported_devices_and_logs_skips(self):
         """Forward to all supported ZHA models with their respective write paths."""
         # Source integration does not affect the selected climate event's payload.

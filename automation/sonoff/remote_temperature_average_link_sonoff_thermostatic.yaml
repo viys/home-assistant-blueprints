@@ -92,7 +92,7 @@ variables:
       zha_write: number
     TP-WGZBA:
       integrations: [zha, mqtt]
-      mqtt_modes: [external, remote_temperature, remote_source_offline]
+      mqtt_modes: [external, remote_temperature, remote_source_offline, bound, remote_bound, local_offline, remote_recovered]
       zha_mode_kind: enum
       zha_mode_pattern: ''
       zha_write: attribute
@@ -125,7 +125,7 @@ variables:
   target_mode_entities: >
     {% set ns = namespace(entities=[]) %}
     {% for entity in target_entities %}
-      {% if entity is match('^select[.].*_temperature_sensor_select(?:_[0-9]+)?$') %}
+      {% if entity is match('^select[.].*_(temperature_sensor_select|remote_property_linkage_remote_temp_bind)(?:_[0-9]+)?$') %}
         {% set ns.entities = ns.entities + [entity] %}
       {% elif entity.startswith('sensor.') and state_attr(entity, 'device_class') == 'enum'
             and states(entity) in ['internal_sensor', 'external_sensor'] %}
@@ -141,7 +141,7 @@ variables:
     {{ ns.entities | unique | list }}
   target_value_entities: >
     {{ target_entities
-       | select('match', '^number[.].*_(external_temperature_sensor_value|external_temperature_input)(?:_[0-9]+)?$')
+       | select('match', '^number[.].*_(external_temperature_sensor_value|external_temperature_input|remote_property_linkage_remote_temp)(?:_[0-9]+)?$')
        | list }}
 
 triggers:
@@ -271,10 +271,24 @@ actions:
               {{ ns.values[0] if ns.values | count == 1 else '' }}
             mqtt_mode_entities: >
               {{ device_entity_ids | select('match', '^select[.].*_temperature_sensor_select(?:_[0-9]+)?$') | list }}
-            mqtt_mode: "{{ mqtt_mode_entities[0] if mqtt_mode_entities | count == 1 else '' }}"
             mqtt_temperature_entities: >
               {{ device_entity_ids | select('match', '^number[.].*_external_temperature_input(?:_[0-9]+)?$') | list }}
-            mqtt_temperature: "{{ mqtt_temperature_entities[0] if mqtt_temperature_entities | count == 1 else '' }}"
+            mqtt_private_mode_entities: >
+              {{ device_entity_ids | select('match', '^select[.].*_remote_property_linkage_remote_temp_bind(?:_[0-9]+)?$') | list }}
+            mqtt_private_temperature_entities: >
+              {{ device_entity_ids | select('match', '^number[.].*_remote_property_linkage_remote_temp(?:_[0-9]+)?$') | list }}
+            mqtt_mode: >
+              {{ mqtt_mode_entities[0] if mqtt_mode_entities | count == 1
+                 else (mqtt_private_mode_entities[0]
+                       if target_model == 'TP-WGZBA' and mqtt_mode_entities | count == 0
+                          and mqtt_private_mode_entities | count == 1
+                       else '') }}
+            mqtt_temperature: >
+              {{ mqtt_temperature_entities[0] if mqtt_temperature_entities | count == 1
+                 else (mqtt_private_temperature_entities[0]
+                       if target_model == 'TP-WGZBA' and mqtt_temperature_entities | count == 0
+                          and mqtt_private_temperature_entities | count == 1
+                       else '') }}
         - condition: template
           value_template: >
             {{ trigger.id != 'target_mode_changed'
